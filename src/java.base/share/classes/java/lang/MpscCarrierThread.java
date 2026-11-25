@@ -30,6 +30,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import jdk.internal.misc.BlockingCarrier;
 import jdk.internal.vm.annotation.Contended;
 import sun.nio.ch.LocalPoller;
 
@@ -61,12 +62,14 @@ import static java.lang.MpscVirtualThreadScheduler.setHome;
  * <ul>
  * <li>A task offered to a parked carrier is never missed, and a park costs at most
  *     one wake.
- * <li>No task runs while the state reads PARKED.
+ * <li>The loop runs the tasks it takes only in run(task), never while the state reads
+ *     PARKED. A poll unparks threads through their scheduler's onContinue on this
+ *     thread: a custom scheduler that runs the task there runs it outside run(task),
+ *     and in a blocking poll while the state reads PARKED.
  * <li>The queue is one live FIFO: a task runs after everything queued on this carrier
  *     before it, unless a thief takes it first. A runnable thread is in exactly one
- *     carrier's queue or is a task in hand.
- * <li>The own thread offers only with no thread mounted; run(task) is the only place a
- *     task runs.
+ *     carrier's queue, is a task in hand, or is in the offload pool.
+ * <li>The own thread offers only with no thread mounted.
  * <li>With stealing, a task is announced unless it is the next task its owner runs: by
  *     its producer when that is another thread, else by the owner before its next task
  *     (or after WAKING).
@@ -75,8 +78,12 @@ import static java.lang.MpscVirtualThreadScheduler.setHome;
  * <p>Memory order: enterParked's volatile store of PARKED, then the recheck's volatile
  * read of the producer index, pairs with submit's producer-index CAS, then its volatile
  * read of carrierState.
+ *
+ * <p>A carrier is a BlockingCarrier: a virtual thread that begins a Blocker section
+ * here moves to the offload pool ({@link MpscOffloadPool}) and comes back home as a
+ * wake from another thread.
  */
-final class MpscCarrierThread extends Thread implements LocalPoller.Carrier {
+final class MpscCarrierThread extends Thread implements LocalPoller.Carrier, BlockingCarrier {
     private static final VarHandle STATE;
     static {
         try {
@@ -113,9 +120,14 @@ final class MpscCarrierThread extends Thread implements LocalPoller.Carrier {
     @Contended("local")
     private boolean unannounced;
 
-    MpscCarrierThread(int id, MpscVirtualThreadScheduler scheduler, IdleSet idleSet,
-                      SearchGate gate, LocalPoller poller) {
-        super(null, null, "mpsc-carrier-" + id, 0, false);
+    // a pinned thread's Blocker section runs here: set at its begin, cleared at its end,
+    // and no other thread runs here in between
+    @Contended("local")
+    private boolean pinnedSection;
+
+    MpscCarrierThread(ThreadGroup group, int id, MpscVirtualThreadScheduler scheduler,
+                      IdleSet idleSet, SearchGate gate, LocalPoller poller) {
+        super(group, null, "mpsc-carrier-" + id, 0, false);
         this.id = id;
         this.scheduler = scheduler;
         this.idleSet = idleSet;
@@ -169,7 +181,7 @@ final class MpscCarrierThread extends Thread implements LocalPoller.Carrier {
     private void enterParked() {
         carrierState = PARKED;
         if (STEAL) {
-            idleSet.setIdle(this);
+            idleSet.setIdle(id);
         }
     }
 
@@ -177,7 +189,7 @@ final class MpscCarrierThread extends Thread implements LocalPoller.Carrier {
     private void leaveParked() {
         int prev = (int) STATE.getAndSet(this, RUNNING);
         if (STEAL) {
-            idleSet.clearIdle(this);
+            idleSet.clearIdle(id);
             if (prev == WAKING) {
                 announceBacklog(false);
             } else if (prev >= SEARCHING) {
@@ -190,7 +202,7 @@ final class MpscCarrierThread extends Thread implements LocalPoller.Carrier {
     private void abortPark() {
         int prev = (int) STATE.getAndSet(this, RUNNING);
         if (STEAL) {
-            idleSet.clearIdle(this);
+            idleSet.clearIdle(id);
             if (prev == WAKING) {
                 announceBacklog(true);
             } else if (prev >= SEARCHING) {
@@ -254,6 +266,55 @@ final class MpscCarrierThread extends Thread implements LocalPoller.Carrier {
     @Override
     public LocalPoller localPoller() {
         return poller;
+    }
+
+    // ---- Blocker sections ----
+
+    /**
+     * Invoked by the virtual thread mounted here as it begins a Blocker section: yields
+     * with its task's offload hint set, and onContinue hands it to the offload pool.
+     * Returns false, with no yield, if the pool has no thread to give, the thread is a
+     * custom scheduler's, or a pinned thread's section already runs here. A hint still
+     * set after the yield means the thread is pinned: the section runs here and
+     * endBlocking reports it, which relies on Thread.yield() always trying to unmount.
+     * An OutOfMemoryError from the yield propagates, as a failed compensation does on a
+     * CarrierThread.
+     */
+    @Override
+    public boolean beginBlocking() {
+        if (pinnedSection) {
+            return false;
+        }
+        MpscOffloadPool pool = scheduler.offloadPool();
+        if (pool == null || !pool.mayTake()
+                || !(((VirtualThread) Thread.currentThread()).virtualThreadTask()
+                        instanceof MpscVirtualThreadScheduler.MpscTask task)) {
+            return false;
+        }
+        boolean stayed;
+        task.offload = true;
+        try {
+            Thread.yield();
+        } finally {
+            stayed = task.offload;
+            task.offload = false;
+        }
+        if (stayed) {
+            pinnedSection = true;
+        }
+        return true;
+    }
+
+    /**
+     * Invoked when a section ends on this carrier: a pinned thread's section is recorded
+     * as a jdk.VirtualThreadPinned event, from the failed yield to now.
+     */
+    @Override
+    public void endBlocking() {
+        if (pinnedSection) {
+            pinnedSection = false;
+            VirtualThread.postPinnedEvent("Blocking operation");
+        }
     }
 
     // ---- The carrier's own loops ----
