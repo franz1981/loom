@@ -45,6 +45,7 @@ import jdk.internal.misc.InnocuousThread;
 import jdk.internal.misc.TerminatingThreadLocal;
 import jdk.internal.vm.Continuation;
 import jdk.internal.vm.ContinuationSupport;
+import jdk.internal.vm.MpscScheduler;
 import jdk.internal.vm.annotation.Stable;
 
 /**
@@ -92,7 +93,30 @@ public abstract class Poller {
          * for I/O. If there are no events then the poller threads park until there
          * are I/O events to poll. The write poller is a system-wide platform thread.
          */
-        POLLER_PER_CARRIER
+        POLLER_PER_CARRIER,
+
+        /**
+         * Each carrier thread of the MPSC scheduler owns a {@link LocalPoller}, which
+         * virtual threads mounted on it register with to read; the carrier blocks in it
+         * when idle. No master poller or sub-pollers. Write pollers, and read pollers for
+         * virtual threads on carriers without a local poller, are system-wide platform
+         * threads, as in {@link #SYSTEM_THREADS}. Only with the MPSC scheduler, where
+         * {@link LocalPollers#enabled()}, and then the default on Linux. POLLER_PER_CARRIER
+         * is not supported with the MPSC scheduler.
+         */
+        CARRIER_LOCAL_POLLER
+    }
+
+    /**
+     * Whether a mode named by jdk.pollerMode can be used: POLLER_PER_CARRIER not with the
+     * MPSC scheduler, CARRIER_LOCAL_POLLER only where {@link LocalPollers#enabled()}.
+     */
+    private static boolean isSupported(Mode mode) {
+        return switch (mode) {
+            case POLLER_PER_CARRIER   -> !MpscScheduler.enabled();
+            case CARRIER_LOCAL_POLLER -> MpscScheduler.enabled() && LocalPollers.enabled();
+            default                   -> true;
+        };
     }
 
     /**
@@ -106,10 +130,14 @@ public abstract class Poller {
                     case "1" -> Mode.SYSTEM_THREADS;
                     case "2" -> Mode.VTHREAD_POLLERS;
                     case "3" -> Mode.POLLER_PER_CARRIER;
+                    case "4" -> Mode.CARRIER_LOCAL_POLLER;
                     default -> {
                         throw new RuntimeException(s + " is not a valid polling mode");
                     }
                 };
+                if (!isSupported(mode)) {
+                    throw new RuntimeException(s + " is not a valid polling mode");
+                }
                 provider = PollerProvider.createProvider(mode);
             } else {
                 provider = PollerProvider.createProvider();
@@ -121,6 +149,7 @@ public abstract class Poller {
                 case SYSTEM_THREADS     -> new SystemThreadsPollerGroup(provider, readPollers, writePollers);
                 case VTHREAD_POLLERS    -> new VThreadsPollerGroup(provider, readPollers, writePollers);
                 case POLLER_PER_CARRIER -> new PollerPerCarrierPollerGroup(provider, writePollers);
+                case CARRIER_LOCAL_POLLER -> new CarrierLocalPollerGroup(provider, readPollers, writePollers);
             };
             group.start();
 
@@ -904,5 +933,123 @@ public abstract class Poller {
      */
     public static List<Poller> writePollers() {
         return POLLER_GROUP.writePollers();
+    }
+
+    /**
+     * The poller group for {@link Mode#CARRIER_LOCAL_POLLER}.
+     */
+    private static class CarrierLocalPollerGroup extends PollerGroup {
+        // system-wide, in platform threads; the read pollers serve threads with no
+        // carrier-local poller, e.g. under a custom scheduler wrapping the built-in one
+        private final Poller[] readPollers;
+        private final Poller[] writePollers;
+
+        CarrierLocalPollerGroup(PollerProvider provider,
+                                int readPollerCount,
+                                int writePollerCount) throws IOException {
+            super(provider);
+            Poller[] readPollers = new Poller[readPollerCount];
+            Poller[] writePollers = new Poller[writePollerCount];
+            try {
+                for (int i = 0; i < readPollerCount; i++) {
+                    readPollers[i] = provider.readPoller(false);
+                }
+                for (int i = 0; i < writePollerCount; i++) {
+                    writePollers[i] = provider.writePoller(false);
+                }
+            } catch (Throwable e) {
+                PollerGroup.closeAll(readPollers);
+                PollerGroup.closeAll(writePollers);
+                throw e;
+            }
+            this.readPollers = readPollers;
+            this.writePollers = writePollers;
+        }
+
+        @Override
+        void start() {
+            Arrays.stream(readPollers).forEach(p -> {
+                startPlatformThread("Read-Poller", p::pollerLoop);
+            });
+            Arrays.stream(writePollers).forEach(p -> {
+                startPlatformThread("Write-Poller", p::pollerLoop);
+            });
+        }
+
+        @Override
+        void prepareForTermination() {
+            Arrays.stream(readPollers).forEach(Poller::shutdown);
+            Arrays.stream(writePollers).forEach(Poller::shutdown);
+        }
+
+        private Poller readPoller(int fdVal) {
+            int index = provider().fdValToIndex(fdVal, readPollers.length);
+            return readPollers[index];
+        }
+
+        private Poller writePoller(int fdVal) {
+            int index = provider().fdValToIndex(fdVal, writePollers.length);
+            return writePollers[index];
+        }
+
+        private LocalPoller getLocalPoller() {
+            return (JLA.currentCarrierThread() instanceof LocalPoller.Carrier c)
+                    ? c.localPoller()
+                    : null;
+        }
+
+        @Override
+        void poll(Object blocker, int fdVal, int event, long nanos,
+                  BooleanSupplier isOpen) throws IOException {
+            if (event == Net.POLLIN && Thread.currentThread().isVirtual()) {
+                // pinned: only a poller's own carrier may register with it
+                LocalPoller poller;
+                Continuation.pin();
+                try {
+                    poller = getLocalPoller();
+                    if (poller != null) {
+                        poller.register(fdVal, event, Thread.currentThread());
+                    }
+                } finally {
+                    Continuation.unpin();
+                }
+                if (poller != null) {
+                    try {
+                        if (isOpen.getAsBoolean()) {
+                            if (nanos > 0) {
+                                LockSupport.parkNanos(nanos);
+                            } else {
+                                LockSupport.park();
+                            }
+                        }
+                    } finally {
+                        poller.deregister(fdVal, Thread.currentThread());
+                    }
+                    return;
+                }
+            }
+
+            // POLLOUT, or a thread with no carrier-local poller: system-wide pollers
+            if (event == Net.POLLIN) {
+                readPoller(fdVal).poll(blocker, fdVal, nanos, isOpen);
+            } else {
+                writePoller(fdVal).poll(blocker, fdVal, nanos, isOpen);
+            }
+        }
+
+        @Override
+        Poller masterPoller() {
+            return null;
+        }
+
+        @Override
+        List<Poller> readPollers() {
+            return List.of(readPollers);
+        }
+
+        @Override
+        List<Poller> writePollers() {
+            return List.of(writePollers);
+        }
     }
 }
