@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <ctype.h>
+#include <errno.h>
 
 #include "jni.h"
 
@@ -46,6 +47,15 @@ static void ThrowException(JNIEnv *env, const char *name, const char *msg) {
     jclass cls = (*env)->FindClass(env, name);
     if (cls != NULL) {
         (*env)->ThrowNew(env, cls, msg);
+    }
+}
+
+JNIEXPORT void JNICALL Java_UringInheritedRead_setReceiveLowWater
+  (JNIEnv *env, jclass cls, jint fd, jint value)
+{
+    int lowat = value;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &lowat, sizeof(lowat)) < 0) {
+        ThrowException(env, "java/io/IOException", strerror(errno));
     }
 }
 

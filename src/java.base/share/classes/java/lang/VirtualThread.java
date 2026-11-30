@@ -226,6 +226,10 @@ final class VirtualThread extends BaseVirtualThread {
         return DEFAULT_SCHEDULER;
     }
 
+    boolean usesBuiltinScheduler() {
+        return scheduler == BUILTIN_SCHEDULER;
+    }
+
     /**
      * Returns the continuation scope used for virtual threads.
      */

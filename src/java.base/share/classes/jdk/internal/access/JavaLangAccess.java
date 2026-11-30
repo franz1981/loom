@@ -634,6 +634,11 @@ public interface JavaLangAccess {
     void unparkVirtualThread(Thread thread);
 
     /**
+     * Returns true if the virtual thread runs on the built-in ForkJoinPool scheduler.
+     */
+    boolean usesBuiltinVirtualThreadScheduler(Thread thread);
+
+    /**
      * Returns the builtin virtual thread scheduler.
      */
     Thread.VirtualThreadScheduler builtinVirtualThreadScheduler();

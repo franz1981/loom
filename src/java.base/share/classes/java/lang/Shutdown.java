@@ -49,6 +49,7 @@ class Shutdown {
     //     shutdown hooks and waits until they finish
     // (2) I/O poller threads supporting virtual threads doing blocking I/O
     // (3) DeleteOnExit hook
+    // (4) io_uring owners supporting virtual threads doing blocking socket I/O
     private static final int MAX_SYSTEM_HOOKS = 10;
     private static final Runnable[] hooks = new Runnable[MAX_SYSTEM_HOOKS];
 

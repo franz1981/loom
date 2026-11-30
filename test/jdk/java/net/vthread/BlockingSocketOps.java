@@ -39,6 +39,13 @@
  */
 
 /*
+ * @test id=uring
+ * @requires os.family == "linux"
+ * @library /test/lib
+ * @run junit/othervm -Djdk.nio.uring.blockingSocket=true ${test.main.class}
+ */
+
+/*
  * @test id=no-write-poller-thread
  * @requires (os.family == "linux") | (os.family == "mac")
  * @library /test/lib

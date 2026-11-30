@@ -71,7 +71,7 @@ import jdk.internal.util.Exceptions;
 
 class SocketChannelImpl
     extends SocketChannel
-    implements SelChImpl
+    implements SelChImpl, UringSocketIO.Endpoint
 {
     // Used to make native read and write calls
     private static final NativeDispatcher nd = new SocketDispatcher();
@@ -88,10 +88,10 @@ class SocketChannelImpl
     private final int fdVal;
 
     // Lock held by current reading or connecting thread
-    private final ReentrantLock readLock = new ReentrantLock();
+    private final ReentrantLock readLock = UringSocketIO.newSocketLock();
 
     // Lock held by current writing or connecting thread
-    private final ReentrantLock writeLock = new ReentrantLock();
+    private final ReentrantLock writeLock = UringSocketIO.newSocketLock();
 
     // Lock held by any thread that modifies the state fields declared below
     // DO NOT invoke a blocking I/O operation while holding this lock!
@@ -160,7 +160,7 @@ class SocketChannelImpl
         this.fdVal = IOUtil.fdVal(fd);
     }
 
-    // Constructor for sockets obtained from server sockets
+    // An externally supplied socket may already have non-default options.
     //
     SocketChannelImpl(SelectorProvider sp,
                       ProtocolFamily family,
@@ -168,7 +168,15 @@ class SocketChannelImpl
                       SocketAddress remoteAddress)
         throws IOException
     {
+        this(sp, family, fd, remoteAddress, true);
+    }
+
+    SocketChannelImpl(SelectorProvider sp, ProtocolFamily family, FileDescriptor fd,
+                      SocketAddress remoteAddress, boolean inherited) throws IOException {
         super(sp);
+        if (inherited && readLock instanceof UringSocketLock lock) {
+            lock.inherited = true;
+        }
         this.family = family;
         this.fd = fd;
         this.fdVal = IOUtil.fdVal(fd);
@@ -422,9 +430,11 @@ class SocketChannelImpl
                     return IOStatus.EOF;
 
                 configureSocketNonBlockingIfVirtualThread();
-                n = IOUtil.read(fd, buf, -1, nd);
-                if (blocking) {
-                    while (IOStatus.okayToRetry(n) && isOpen()) {
+                if (blocking && UringSocketIO.enabled()) {
+                    n = IOUtil.tryUringSocketIO(fdVal, buf, true, this, 0, (UringSocketLock) readLock);
+                } else {
+                    n = IOUtil.read(fd, buf, -1, nd);
+                    while (blocking && IOStatus.okayToRetry(n) && isOpen()) {
                         park(Net.POLLIN);
                         n = IOUtil.read(fd, buf, -1, nd);
                     }
@@ -562,9 +572,11 @@ class SocketChannelImpl
             try {
                 beginWrite(blocking);
                 configureSocketNonBlockingIfVirtualThread();
-                n = IOUtil.write(fd, buf, -1, nd);
-                if (blocking) {
-                    while (IOStatus.okayToRetry(n) && isOpen()) {
+                if (blocking && UringSocketIO.enabled()) {
+                    n = IOUtil.tryUringSocketIO(fdVal, buf, false, this, 0, (UringSocketLock) writeLock);
+                } else {
+                    n = IOUtil.write(fd, buf, -1, nd);
+                    while (blocking && IOStatus.okayToRetry(n) && isOpen()) {
                         park(Net.POLLOUT);
                         n = IOUtil.write(fd, buf, -1, nd);
                     }
@@ -1219,10 +1231,10 @@ class SocketChannelImpl
                 throw new NotYetConnectedException();
             if (!isInputClosed) {
                 Net.shutdown(fd, Net.SHUT_RD);
+                isInputClosed = true;
                 if (readerThread != null && readerThread.isVirtual()) {
                     Poller.stopPoll(readerThread);
                 }
-                isInputClosed = true;
             }
             return this;
         }
@@ -1236,10 +1248,10 @@ class SocketChannelImpl
                 throw new NotYetConnectedException();
             if (!isOutputClosed) {
                 Net.shutdown(fd, Net.SHUT_WR);
+                isOutputClosed = true;
                 if (writerThread != null && writerThread.isVirtual()) {
                     Poller.stopPoll(writerThread);
                 }
-                isOutputClosed = true;
             }
             return this;
         }
@@ -1251,6 +1263,11 @@ class SocketChannelImpl
 
     boolean isOutputOpen() {
         return !isOutputClosed;
+    }
+
+    @Override
+    public boolean uringCancelled(boolean read) {
+        return !isOpen() || (read ? isInputClosed : isOutputClosed);
     }
 
     /**

@@ -2340,6 +2340,10 @@ public final class System {
                 }
             }
 
+            public boolean usesBuiltinVirtualThreadScheduler(Thread thread) {
+                return thread instanceof VirtualThread vt && vt.usesBuiltinScheduler();
+            }
+
             public Thread.VirtualThreadScheduler builtinVirtualThreadScheduler() {
                 return VirtualThread.builtinScheduler(true);
             }

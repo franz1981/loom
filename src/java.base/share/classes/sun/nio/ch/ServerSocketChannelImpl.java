@@ -74,6 +74,7 @@ class ServerSocketChannelImpl
     // Our file descriptor
     private final FileDescriptor fd;
     private final int fdVal;
+    private final boolean inherited;
 
     // Lock held by thread currently blocked on this channel
     private final ReentrantLock acceptLock = new ReentrantLock();
@@ -128,6 +129,7 @@ class ServerSocketChannelImpl
         }
 
         this.family = family;
+        this.inherited = false;
         if (family == UNIX) {
             this.fd = UnixDomainSockets.socket();
         } else {
@@ -150,6 +152,7 @@ class ServerSocketChannelImpl
             this.family = Net.isIPv6Available() ? INET6 : INET;
         }
         this.fd = fd;
+        this.inherited = true;
         this.fdVal = IOUtil.fdVal(fd);
 
         if (bound) {
@@ -483,7 +486,7 @@ class ServerSocketChannelImpl
         try {
             // newly accepted socket is initially in blocking mode
             IOUtil.configureBlocking(newfd, true);
-            return new SocketChannelImpl(provider(), family, newfd, sa);
+            return new SocketChannelImpl(provider(), family, newfd, sa, inherited);
         } catch (Exception e) {
             nd.close(newfd);
             throw e;
