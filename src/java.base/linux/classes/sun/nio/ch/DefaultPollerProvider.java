@@ -69,6 +69,6 @@ class DefaultPollerProvider extends PollerProvider {
 
     @Override
     LocalPoller localPoller() throws IOException {
-        return new CarrierLocalPoller();
+        return UringSocketIO.REQUESTED ? new UringLocalPoller() : new CarrierLocalPoller();
     }
 }

@@ -45,7 +45,9 @@ final class EventFD {
     }
 
     void set() throws IOException {
-        set0(efd);
+        while (set0(efd) == IOStatus.INTERRUPTED) {
+            // Retry a signal interrupted before it incremented the counter.
+        }
     }
 
     void reset() throws IOException {

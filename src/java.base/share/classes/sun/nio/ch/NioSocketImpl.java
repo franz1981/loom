@@ -75,17 +75,18 @@ import static jdk.internal.util.Exceptions.formatMsg;
  * the semantics of blocking operations.
  */
 
-public final class NioSocketImpl extends SocketImpl implements PlatformSocketImpl {
+public final class NioSocketImpl extends SocketImpl
+        implements PlatformSocketImpl, UringSocketIO.Endpoint {
     private static final NativeDispatcher nd = new SocketDispatcher();
 
     // true if this is a SocketImpl for a ServerSocket
     private final boolean server;
 
     // Lock held when reading (also used when accepting or connecting)
-    private final ReentrantLock readLock = new ReentrantLock();
+    private final ReentrantLock readLock = UringSocketIO.newSocketLock();
 
     // Lock held when writing
-    private final ReentrantLock writeLock = new ReentrantLock();
+    private final ReentrantLock writeLock = UringSocketIO.newSocketLock();
 
     // The stateLock for read/changing state
     private final Object stateLock = new Object();
@@ -195,6 +196,15 @@ public final class NioSocketImpl extends SocketImpl implements PlatformSocketImp
         park(fd, event, 0);
     }
 
+    // beginRead/beginWrite keep fd registered until the original CQE is consumed.
+    // A mixed platform/virtual close may dup2 the pre-close socket over fd. That
+    // socket has no peer, and its descriptor number cannot be reused before end I/O.
+    // Both the waiter and the ring owner can observe close before submission.
+    @Override
+    public boolean uringCancelled(boolean read) {
+        return !isOpen() || (read ? isInputClosed : isOutputClosed);
+    }
+
     /**
      * Ensures that the socket is configured non-blocking invoked on a virtual
      * thread or the operation has a timeout
@@ -241,13 +251,17 @@ public final class NioSocketImpl extends SocketImpl implements PlatformSocketImp
     /**
      * Attempts to read bytes from the socket into the given byte array.
      */
-    private int tryRead(FileDescriptor fd, byte[] b, int off, int len)
-        throws IOException
+    private int tryRead(FileDescriptor fd, byte[] b, int off, int len,
+                        boolean useRing, long deadline) throws IOException
     {
         ByteBuffer dst = Util.getTemporaryDirectBuffer(len);
         assert dst.position() == 0;
         try {
-            int n = nd.read(fd, ((DirectBuffer)dst).address(), len);
+            long address = ((DirectBuffer) dst).address();
+            int n = useRing
+                    ? UringSocketIO.tryIO(fdVal(fd), address, len, true, dst, this, deadline,
+                                          (UringSocketLock) readLock)
+                    : nd.read(fd, address, len);
             if (n > 0) {
                 dst.get(b, off, n);
             }
@@ -265,14 +279,14 @@ public final class NioSocketImpl extends SocketImpl implements PlatformSocketImp
         throws IOException
     {
         long startNanos = System.nanoTime();
-        int n = tryRead(fd, b, off, len);
+        int n = tryRead(fd, b, off, len, false, 0);
         while (n == IOStatus.UNAVAILABLE && isOpen()) {
             long remainingNanos = nanos - (System.nanoTime() - startNanos);
             if (remainingNanos <= 0) {
                 throw new SocketTimeoutException("Read timed out");
             }
             park(fd, Net.POLLIN, remainingNanos);
-            n = tryRead(fd, b, off, len);
+            n = tryRead(fd, b, off, len, false, 0);
         }
         return n;
     }
@@ -293,15 +307,20 @@ public final class NioSocketImpl extends SocketImpl implements PlatformSocketImp
             if (isInputClosed)
                 return -1;
             configureNonBlockingIfNeeded(fd, remainingNanos > 0);
-            if (remainingNanos > 0) {
+            n = IOStatus.UNSUPPORTED;
+            if (UringSocketIO.enabled()) {
+                long deadline = remainingNanos > 0 ? System.nanoTime() + remainingNanos : 0;
+                n = tryRead(fd, b, off, len, true, deadline);
+            }
+            if (n == IOStatus.UNSUPPORTED && remainingNanos > 0) {
                 // read with timeout
                 n = timedRead(fd, b, off, len, remainingNanos);
-            } else {
+            } else if (n == IOStatus.UNSUPPORTED) {
                 // read, no timeout
-                n = tryRead(fd, b, off, len);
+                n = tryRead(fd, b, off, len, false, 0);
                 while (IOStatus.okayToRetry(n) && isOpen()) {
                     park(fd, Net.POLLIN);
-                    n = tryRead(fd, b, off, len);
+                    n = tryRead(fd, b, off, len, false, 0);
                 }
             }
         } catch (InterruptedIOException e) {
@@ -394,14 +413,18 @@ public final class NioSocketImpl extends SocketImpl implements PlatformSocketImp
      * Attempts to write a sequence of bytes to the socket from the given
      * byte array.
      */
-    private int tryWrite(FileDescriptor fd, byte[] b, int off, int len)
+    private int tryWrite(FileDescriptor fd, byte[] b, int off, int len, boolean useRing)
         throws IOException
     {
         ByteBuffer src = Util.getTemporaryDirectBuffer(len);
         assert src.position() == 0;
         try {
             src.put(b, off, len);
-            return nd.write(fd, ((DirectBuffer)src).address(), len);
+            long address = ((DirectBuffer) src).address();
+            return useRing
+                    ? UringSocketIO.tryIO(fdVal(fd), address, len, false, src, this, 0,
+                                          (UringSocketLock) writeLock)
+                    : nd.write(fd, address, len);
         } finally {
             Util.offerFirstTemporaryDirectBuffer(src);
         }
@@ -418,10 +441,16 @@ public final class NioSocketImpl extends SocketImpl implements PlatformSocketImp
         FileDescriptor fd = beginWrite();
         try {
             configureNonBlockingIfNeeded(fd, false);
-            n = tryWrite(fd, b, off, len);
-            while (IOStatus.okayToRetry(n) && isOpen()) {
-                park(fd, Net.POLLOUT);
-                n = tryWrite(fd, b, off, len);
+            n = IOStatus.UNSUPPORTED;
+            if (UringSocketIO.enabled()) {
+                n = tryWrite(fd, b, off, len, true);
+            }
+            if (n == IOStatus.UNSUPPORTED) {
+                n = tryWrite(fd, b, off, len, false);
+                while (IOStatus.okayToRetry(n) && isOpen()) {
+                    park(fd, Net.POLLOUT);
+                    n = tryWrite(fd, b, off, len, false);
+                }
             }
         } catch (InterruptedIOException e) {
             throw e;
@@ -1143,10 +1172,10 @@ public final class NioSocketImpl extends SocketImpl implements PlatformSocketImp
             ensureOpenAndConnected();
             if (!isInputClosed) {
                 Net.shutdown(fd, Net.SHUT_RD);
+                isInputClosed = true;
                 if (readerThread != null && readerThread.isVirtual()) {
                     Poller.stopPoll(readerThread);
                 }
-                isInputClosed = true;
             }
         }
     }
@@ -1157,10 +1186,10 @@ public final class NioSocketImpl extends SocketImpl implements PlatformSocketImp
             ensureOpenAndConnected();
             if (!isOutputClosed) {
                 Net.shutdown(fd, Net.SHUT_WR);
+                isOutputClosed = true;
                 if (writerThread != null && writerThread.isVirtual()) {
                     Poller.stopPoll(writerThread);
                 }
-                isOutputClosed = true;
             }
         }
     }

@@ -51,6 +51,51 @@ public final class IOUtil {
 
     private IOUtil() { }                // No instantiation
 
+    /**
+     * Attempts one blocking socket operation while the caller keeps the
+     * descriptor registered. The waiting thread holds a direct buffer's
+     * session through native retirement, including a thread-confined session.
+     */
+    static int tryUringSocketIO(int fd, ByteBuffer buffer, boolean read,
+                                UringSocketIO.Endpoint socket, long deadline,
+                                UringSocketLock completion) throws IOException {
+        if (read && buffer.isReadOnly()) {
+            throw new IllegalArgumentException("Read-only buffer");
+        }
+        int pos = buffer.position();
+        int rem = buffer.remaining();
+        if (rem == 0) {
+            return 0;
+        }
+
+        boolean staged = !(buffer instanceof DirectBuffer);
+        ByteBuffer nativeBuffer = staged ? Util.getTemporaryDirectBuffer(rem) : buffer;
+        int nativePos = staged ? 0 : pos;
+        try {
+            if (staged && !read) {
+                nativeBuffer.put(0, buffer, pos, rem);
+            }
+            acquireScope(nativeBuffer, false);
+            try {
+                int n = UringSocketIO.tryIO(fd, bufferAddress(nativeBuffer) + nativePos,
+                        rem, read, nativeBuffer, socket, deadline, completion);
+                if (n > 0) {
+                    if (staged && read) {
+                        buffer.put(pos, nativeBuffer, 0, n);
+                    }
+                    buffer.position(pos + n);
+                }
+                return n;
+            } finally {
+                releaseScope(nativeBuffer);
+            }
+        } finally {
+            if (staged) {
+                Util.offerFirstTemporaryDirectBuffer(nativeBuffer);
+            }
+        }
+    }
+
     static int write(FileDescriptor fd, ByteBuffer src, long position,
                      NativeDispatcher nd)
         throws IOException

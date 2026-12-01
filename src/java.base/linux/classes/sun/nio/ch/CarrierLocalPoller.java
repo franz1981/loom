@@ -36,14 +36,14 @@ import static sun.nio.ch.EPoll.*;
  * {@link #wakeup()} signals an eventfd in the same epoll set. Created only by the
  * Linux DefaultPollerProvider.
  */
-final class CarrierLocalPoller implements LocalPoller {
+class CarrierLocalPoller implements LocalPoller {
 
     private static final int ENOENT = 2;
     private static final int MAX_EVENTS = 64;
 
-    private final int epfd;
+    final int epfd;
     private final long pollAddress;
-    private final EventFD eventfd;
+    final EventFD eventfd;
     private final FdMap fdToThread = new FdMap();
 
     CarrierLocalPoller() throws IOException {

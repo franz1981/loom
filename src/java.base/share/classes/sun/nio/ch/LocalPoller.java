@@ -40,6 +40,10 @@ import java.io.IOException;
  */
 public interface LocalPoller {
 
+    /** Called once on the native owner, before it runs work or parks. */
+    default void start() { }
+
+
     /**
      * Registers a file descriptor for the given event; the thread is unparked when
      * it is ready. Called before the thread parks.

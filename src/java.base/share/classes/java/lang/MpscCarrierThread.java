@@ -326,6 +326,9 @@ final class MpscCarrierThread extends Thread implements LocalPoller.Carrier, Blo
 
     @Override
     public void run() {
+        if (poller != null) {
+            poller.start();
+        }
         for (;;) {
             VirtualThreadTask task = pollShared();
             if (task != null) {
